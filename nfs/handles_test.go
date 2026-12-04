@@ -105,3 +105,39 @@ func TestReadAtEndOfFile(t *testing.T) {
 		t.Errorf("read crossing the end: %q, %v; want the last 10 bytes", got, err)
 	}
 }
+
+// TestReadServesWhatADeckAsksFor reads a file in the sizes decks ask for. An
+// XDJ-RX2 asks for 32768 bytes and takes a shorter answer as a bad file, so
+// a read up to maxServeSize is answered in full, and a larger one is capped.
+func TestReadServesWhatADeckAsksFor(t *testing.T) {
+	root := t.TempDir()
+	content := bytes.Repeat([]byte("mp3 "), 20000) // 80,000 bytes
+	if err := os.WriteFile(filepath.Join(root, "track.mp3"), content, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	srv := NewServer(root)
+	c := newClient(net.IPv4(127, 0, 0, 1), time.Second)
+	c.transport = serverTransport(t, srv, &Portmapper{mountPort: mountPortNum, nfsPort: nfsPortNum})
+	if err := c.resolvePorts(); err != nil {
+		t.Fatal(err)
+	}
+	dir, err := c.mount("/C/")
+	if err != nil {
+		t.Fatal(err)
+	}
+	fh, _, err := c.lookup(dir, "track.mp3")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct{ count, want uint32 }{
+		{8192, 8192},   // XDJ-XZ
+		{16384, 16384}, // CDJ
+		{32768, 32768}, // XDJ-RX2
+		{65536, maxServeSize},
+	} {
+		got, err := c.read(fh, 0, tc.count)
+		if err != nil || uint32(len(got)) != tc.want || !bytes.Equal(got, content[:len(got)]) {
+			t.Errorf("read of %d bytes: %d bytes, %v; want the first %d", tc.count, len(got), err, tc.want)
+		}
+	}
+}
