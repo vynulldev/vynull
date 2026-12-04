@@ -25,6 +25,17 @@ const (
 	mountPortNum = 38251
 	nfsPortNum   = 2049
 	maxReadSize  = 16384 // NFS v2 max read size (matches the CDJ)
+
+	// maxServeSize is the most a READ is answered with. An XDJ-RX2 asks for
+	// 32768 bytes at a time and takes a shorter answer as a bad file (E-8305,
+	// play state 0x0e), where an XDJ-XZ asks for 8192.
+	maxServeSize = 32768
+
+	// udpSendBuffer holds the largest READ reply. macOS refuses a datagram
+	// larger than a UDP socket's send buffer, 9216 bytes by default
+	// (net.inet.udp.maxdgram), so a reply to a read over 8192 bytes was never
+	// sent and the deck stayed on "loading".
+	udpSendBuffer = 1 << 17
 )
 
 // fhPrefix is how many leading bytes of a file handle a CDJ leaves alone: it
@@ -336,6 +347,9 @@ func (s *Server) listenUDP(ctx context.Context, port int, handler func(*rpcHeade
 		return
 	}
 	defer conn.Close()
+	if err := conn.SetWriteBuffer(udpSendBuffer); err != nil {
+		dlog.Errorf("nfs udp %d: send buffer: %v", port, err)
+	}
 	s.serveUDP(ctx, conn, handler, duplicate, concurrent)
 }
 
@@ -352,7 +366,9 @@ func (s *Server) serveUDP(ctx context.Context, conn *net.UDPConn, handler func(*
 		if dlog.Enabled(dlog.Trace) {
 			dlog.Tracef("nfs udp %d: send %d bytes to %s\n%s", port, len(resp), addr, hex.Dump(resp[:min(len(resp), 80)]))
 		}
-		conn.WriteToUDP(resp, addr)
+		if _, err := conn.WriteToUDP(resp, addr); err != nil {
+			dlog.Errorf("nfs udp %d: send %d bytes to %s: %v", port, len(resp), addr, err)
+		}
 		if duplicate {
 			// rekordbox sends each MOUNT/Portmap reply twice
 			// ~400µs apart. Without the duplicate the CDJ treats
@@ -647,8 +663,8 @@ func (s *Server) nfsRead(hdr *rpcHeader) []byte {
 		return w.bytes()
 	}
 
-	if count > maxReadSize {
-		count = maxReadSize
+	if count > maxServeSize {
+		count = maxServeSize
 	}
 
 	// For non-MP3 formats, serve transcoded MP3 data instead (unless disabled).
